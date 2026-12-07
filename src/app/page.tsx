@@ -55,7 +55,9 @@ import {
   fetchUserCloudData,
   saveUserCloudData,
   hasMeaningfulLocalData,
-  areCriticalStatesEquivalent,
+  syncFingerprint,
+  readSyncBase,
+  writeSyncBase,
   countApprovedInStatuses
 } from "../lib/cloudSync";
 
@@ -177,6 +179,38 @@ interface Toast {
   id: number;
   message: string;
   duration: number;
+}
+
+// Writes one subject's status to localStorage. "No cursada" is the implicit default
+// (key removed), except for Taller de Integración (3680), whose default is
+// "No la voy a cursar": there "No cursada" has to be stored or a reload resets it.
+function persistSubjectStatus(id: number, status: SubjectStatus | undefined) {
+  if ((!status || status === "No cursada") && id !== 3680) {
+    localStorage.removeItem(`subject-status-${id}`);
+  } else {
+    localStorage.setItem(`subject-status-${id}`, status || "No cursada");
+  }
+}
+
+// Removes this device's academic progress from localStorage, leaving device preferences
+// (themes, palette, map zoom) and already-seen notices alone.
+const LOCAL_PROGRESS_KEYS = [
+  "completedSubjects",
+  "subjectGrades",
+  "failedCount",
+  "showPromedio",
+  "numSubjects",
+  "semester",
+  "intermediatePriority",
+  "collapsedYears",
+];
+function clearLocalProgress({ includeSaveSlots }: { includeSaveSlots: boolean }) {
+  ALL_SUBJECT_IDS.forEach(id => localStorage.removeItem(`subject-status-${id}`));
+  localStorage.setItem("subject-status-3680", "No la voy a cursar");
+  LOCAL_PROGRESS_KEYS.forEach(key => localStorage.removeItem(key));
+  if (includeSaveSlots) {
+    [1, 2, 3].forEach(slot => localStorage.removeItem(`elegir_materias_save_state_${slot}`));
+  }
 }
 
 export default function Page() {
@@ -306,7 +340,7 @@ export default function Page() {
             if (db) {
               setDoc(
                 doc(db, "users", user.uid),
-                { aplazos: failedCount, aplazosAcknowledged: true },
+                { aplazosAcknowledged: true },
                 { merge: true }
               ).catch(() => { });
             }
@@ -576,11 +610,7 @@ export default function Page() {
     ALL_SUBJECT_IDS.forEach(id => {
       const st = active.subjectStatuses[id] ?? (id === 3680 ? "No la voy a cursar" : "No cursada");
       fullStatuses[id] = st;
-      if (st === "No cursada" && id !== 3680) {
-        localStorage.removeItem(`subject-status-${id}`);
-      } else {
-        localStorage.setItem(`subject-status-${id}`, st);
-      }
+      persistSubjectStatus(id, st);
       if (st === "Aprobada" || st === "Final" || st === "En curso" || st === "No la voy a cursar") {
         checkedIds.push(id);
       }
@@ -698,15 +728,22 @@ export default function Page() {
         }
 
         const localHasData = hasMeaningfulLocalData(localSnapshot.activeState, localSnapshot.saveSlots);
-        const sameData = areCriticalStatesEquivalent(
-          localSnapshot.activeState,
-          localSnapshot.saveSlots,
-          cloudData.activeState,
-          cloudData.saveSlots
-        );
+        const localFp = syncFingerprint(localSnapshot.activeState, localSnapshot.saveSlots);
+        const cloudFp = syncFingerprint(cloudData.activeState, cloudData.saveSlots);
+        // Last state this device knows was in the cloud. null on first sign-in here.
+        const baseFp = readSyncBase(firebaseUser.uid);
+        const localUnchangedSinceSync = baseFp !== null && localFp === baseFp;
+        const cloudUnchangedSinceSync = baseFp !== null && cloudFp === baseFp;
 
-        if (!localHasData || sameData) {
+        if (!localHasData || localFp === cloudFp || localUnchangedSinceSync) {
+          // Nothing local to lose: this device is in sync or simply behind the cloud.
           applyStateToLocal(cloudData.activeState, cloudData.saveSlots);
+          writeSyncBase(firebaseUser.uid, cloudFp);
+          isAutoSyncReadyRef.current = true;
+          setSyncStatus("synced");
+        } else if (cloudUnchangedSinceSync) {
+          // Only this device changed (e.g. the tab closed before the debounced upload ran).
+          await saveUserCloudData(firebaseUser.uid, localSnapshot.activeState, localSnapshot.saveSlots);
           isAutoSyncReadyRef.current = true;
           setSyncStatus("synced");
         } else {
@@ -942,20 +979,62 @@ export default function Page() {
   };
 
   const handleGoogleSignOut = async () => {
+    setShowUserMenu(false);
+
+    // Signing out wipes this device's progress (so the next account to sign in here
+    // doesn't inherit it), so make sure it's in the cloud first.
+    if (user) {
+      const currentActive: UserActiveState = {
+        subjectStatuses,
+        subjectGrades,
+        failedCount,
+        showPromedio,
+        numSubjects,
+        semester,
+        intermediatePriority,
+        colorMode,
+        materiaPalette,
+        colorBlindMode,
+        collapsedYears
+      };
+      let synced = readSyncBase(user.uid) === syncFingerprint(currentActive, saveStates);
+      if (!synced && isAutoSyncReadyRef.current) {
+        try {
+          await saveUserCloudData(user.uid, currentActive, saveStates);
+          synced = true;
+        } catch (err) {
+          console.error("Sync before sign-out failed:", err);
+        }
+      }
+      if (
+        !synced &&
+        !confirm("Hay cambios en este dispositivo que no se guardaron en la nube. Si cerrás sesión se van a borrar. ¿Cerrar sesión igual?")
+      ) {
+        return;
+      }
+    }
+
+    // Stop auto-save first so the cleared state below is never uploaded.
+    const wasAutoSyncReady = isAutoSyncReadyRef.current;
+    isAutoSyncReadyRef.current = false;
     try {
-      setShowUserMenu(false);
       await signOutGoogle();
-      showToast("Sesión cerrada.");
     } catch (err) {
+      isAutoSyncReadyRef.current = wasAutoSyncReady;
       console.error("Sign-out error:", err);
       showToast("Error al cerrar sesión.");
+      return;
     }
+    clearLocalProgress({ includeSaveSlots: true });
+    resetProgressState({ includeSaveSlots: true });
+    showToast("Sesión cerrada. Tus datos se borraron de este dispositivo (siguen en tu cuenta).");
   };
 
   const handleResolveConflictUseCloud = () => {
     if (!syncConflictModal) return;
     const { cloudData } = syncConflictModal;
     applyStateToLocal(cloudData.activeState, cloudData.saveSlots);
+    if (user) writeSyncBase(user.uid, syncFingerprint(cloudData.activeState, cloudData.saveSlots));
     setSyncConflictModal(null);
     isAutoSyncReadyRef.current = true;
     setSyncStatus("synced");
@@ -1230,12 +1309,7 @@ export default function Page() {
     setFailedCount(snap.failedCount);
 
     ALL_SUBJECT_IDS.forEach(id => {
-      const st = snap.subjectStatuses[id];
-      if (!st || st === "No cursada") {
-        localStorage.removeItem(`subject-status-${id}`);
-      } else {
-        localStorage.setItem(`subject-status-${id}`, st);
-      }
+      persistSubjectStatus(id, snap.subjectStatuses[id]);
     });
 
     if (Object.keys(snap.subjectGrades).length > 0) {
@@ -1319,11 +1393,7 @@ export default function Page() {
     setSubjectStatuses(nextStatuses);
 
     Object.entries(updates).forEach(([idStr, status]) => {
-      if (status === "No cursada") {
-        localStorage.removeItem(`subject-status-${idStr}`);
-      } else {
-        localStorage.setItem(`subject-status-${idStr}`, status);
-      }
+      persistSubjectStatus(Number(idStr), status);
     });
   };
 
@@ -1334,11 +1404,7 @@ export default function Page() {
     setSubjectStatuses(nextStatuses);
 
     // Save to localStorage
-    if (status === "No cursada") {
-      localStorage.removeItem(`subject-status-${id}`);
-    } else {
-      localStorage.setItem(`subject-status-${id}`, status);
-    }
+    persistSubjectStatus(id, status);
 
     // Sync 'completedSubjects' array (IDs of selected checkboxes in legacy system)
     const checkedIds: number[] = [];
@@ -1370,11 +1436,7 @@ export default function Page() {
 
     group.quickSelectIds.forEach(id => {
       nextStatuses[id] = targetStatus;
-      if (targetStatus === "No cursada") {
-        localStorage.removeItem(`subject-status-${id}`);
-      } else {
-        localStorage.setItem(`subject-status-${id}`, targetStatus);
-      }
+      persistSubjectStatus(id, targetStatus);
     });
 
     setSubjectStatuses(nextStatuses);
@@ -1592,12 +1654,7 @@ export default function Page() {
     setSubjectStatuses(targetState.subjectStatuses);
 
     ALL_SUBJECT_IDS.forEach(id => {
-      const st = targetState.subjectStatuses[id];
-      if (!st || st === "No cursada") {
-        localStorage.removeItem(`subject-status-${id}`);
-      } else {
-        localStorage.setItem(`subject-status-${id}`, st);
-      }
+      persistSubjectStatus(id, targetState.subjectStatuses[id]);
     });
 
     const checkedIds: number[] = [];
@@ -1967,11 +2024,7 @@ export default function Page() {
     const checkedIds: number[] = [];
     Object.entries(last.subjectStatuses).forEach(([sid, sval]) => {
       const parsedId = parseInt(sid, 10);
-      if (sval === "No cursada") {
-        localStorage.removeItem(`subject-status-${parsedId}`);
-      } else {
-        localStorage.setItem(`subject-status-${parsedId}`, sval);
-      }
+      persistSubjectStatus(parsedId, sval);
       if (sval === "Aprobada" || sval === "Final" || sval === "En curso" || sval === "No la voy a cursar") {
         checkedIds.push(parsedId);
       }
@@ -1988,37 +2041,41 @@ export default function Page() {
   };
 
   // 7. Reset all selections
+  // Resets the progress held in React state. The localStorage side is clearLocalProgress.
+  const resetProgressState = ({ includeSaveSlots }: { includeSaveSlots: boolean }) => {
+    const resetStatuses: Record<number, SubjectStatus> = {};
+    ALL_SUBJECT_IDS.forEach(id => {
+      resetStatuses[id] = id === 3680 ? "No la voy a cursar" : "No cursada";
+    });
+
+    setSubjectStatuses(resetStatuses);
+    setSubjectGrades({});
+    setFailedCount(0);
+    setShowPromedio(true);
+    setShowDesaprobadosEditor(false);
+    setNumSubjects(null);
+    setNumSubjectsError(false);
+    setSemester(1);
+    setIntermediatePriority(false);
+    setCalculationResults(null);
+    setAllAvailableSubjects([]);
+    setSelectedOptionalIds([]);
+    setIsSimulatingNext(false);
+    setSimulationUndoStack([]);
+    setHasCalculated(false);
+    setCollapsedYears({});
+    historyPastRef.current = [];
+    historyFutureRef.current = [];
+    if (includeSaveSlots) {
+      setSaveStates({ 1: null, 2: null, 3: null });
+    }
+  };
+
   const handleReset = () => {
     if (confirm("¿Estás seguro de que querés resetear todas las materias seleccionadas?")) {
-      localStorage.clear();
-
-      const resetStatuses: Record<number, SubjectStatus> = {};
-      ALL_SUBJECT_IDS.forEach(id => {
-        if (id === 3680) {
-          localStorage.setItem("subject-status-3680", "No la voy a cursar");
-          resetStatuses[3680] = "No la voy a cursar";
-        } else {
-          resetStatuses[id] = "No cursada";
-        }
-      });
-
-      setSubjectStatuses(resetStatuses);
-      setSubjectGrades({});
-      setFailedCount(0);
-      setShowPromedio(true);
-      setShowDesaprobadosEditor(false);
-      setNumSubjects(null);
-      setNumSubjectsError(false);
-      setSemester(1);
-      setIntermediatePriority(false);
-      setCalculationResults(null);
-      setAllAvailableSubjects([]);
-      setSelectedOptionalIds([]);
-      setIsSimulatingNext(false);
-      setSimulationUndoStack([]);
-      setHasCalculated(false);
-      setCollapsedYears({});
-
+      // Only progress: themes, notices already seen and save slots are kept.
+      clearLocalProgress({ includeSaveSlots: false });
+      resetProgressState({ includeSaveSlots: false });
       showToast("Selección reseteada con éxito.");
     }
   };
@@ -2661,7 +2718,7 @@ export default function Page() {
                           if (user && db) {
                             setDoc(
                               doc(db, "users", user.uid),
-                              { aplazos: failedCount, aplazosAcknowledged: true },
+                              { aplazosAcknowledged: true },
                               { merge: true }
                             ).catch(() => { });
                           }

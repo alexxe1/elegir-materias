@@ -25,6 +25,10 @@ const VALID_YEAR_KEYS = new Set<string>([
   "transversales",
 ]);
 
+// Taller de Integración: its default is "No la voy a cursar", so (unlike every other
+// subject) "No cursada" must be stored explicitly or it can't survive a round-trip.
+export const INTEGRACION_ID = 3680;
+
 const VALID_PAGE_THEMES = new Set(["dark", "light", "pink", "black-red", "green", "lavender"]);
 
 function sanitizeColorMode(val: unknown): UserActiveState["colorMode"] {
@@ -48,6 +52,11 @@ function sanitizeStatusMap(raw: unknown): Record<number, SubjectStatus> {
       result[id] = val as SubjectStatus;
     }
   }
+  // Documents written before 3680 was serialized explicitly omitted it when it was
+  // "No cursada" (that value used to be dropped on write).
+  if (!(INTEGRACION_ID in result)) {
+    result[INTEGRACION_ID] = "No cursada";
+  }
   return result;
 }
 
@@ -59,10 +68,13 @@ function serializeStatusMap(map: Record<number, SubjectStatus>): Record<string, 
       Number.isInteger(id) &&
       VALID_SUBJECT_IDS.has(id) &&
       VALID_STATUSES.has(val) &&
-      val !== "No cursada"
+      (val !== "No cursada" || id === INTEGRACION_ID)
     ) {
       out[String(id)] = val;
     }
+  }
+  if (!(String(INTEGRACION_ID) in out)) {
+    out[String(INTEGRACION_ID)] = "No cursada";
   }
   return out;
 }
@@ -323,7 +335,58 @@ export async function saveUserCloudData(
   const payload = buildCloudPayload(active, saveSlots);
   const ref = doc(db, "users", uid);
   await setDoc(ref, payload, { merge: true });
+  writeSyncBase(uid, syncFingerprint(active, saveSlots));
   return payload.updatedAt;
+}
+
+/**
+ * Canonical string for the data that matters when deciding whether two states differ
+ * (same fields as the old areCriticalStatesEquivalent). Keys are sorted so the result
+ * doesn't depend on insertion order.
+ */
+export function syncFingerprint(
+  active: UserActiveState,
+  saveSlots: Record<number, SaveState | null>
+): string {
+  const norm = buildCloudPayload(active, saveSlots);
+  return stableStringify({
+    subjectStatuses: norm.activeState.subjectStatuses,
+    subjectGrades: norm.activeState.subjectGrades,
+    failedCount: norm.activeState.failedCount,
+    intermediatePriority: norm.activeState.intermediatePriority,
+    saveSlots: norm.saveSlots,
+  });
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
+}
+
+// The fingerprint of the last state this device knows is in the cloud (after a
+// successful upload or after applying cloud data). It lets sign-in tell "this
+// device has unsynced edits" apart from "this device is just behind the cloud".
+const syncBaseKey = (uid: string) => `elegir-materias:sync-base:${uid}`;
+
+export function readSyncBase(uid: string): string | null {
+  try {
+    return localStorage.getItem(syncBaseKey(uid));
+  } catch {
+    return null;
+  }
+}
+
+export function writeSyncBase(uid: string, fingerprint: string): void {
+  try {
+    localStorage.setItem(syncBaseKey(uid), fingerprint);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function hasMeaningfulLocalData(
@@ -358,54 +421,4 @@ export function countApprovedInStatuses(statuses: Record<number, SubjectStatus>)
     }
   }
   return count;
-}
-
-function deepEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== typeof b || a === null || b === null) return false;
-  if (typeof a !== "object") return false;
-
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    return a.every((item, idx) => deepEqual(item, b[idx]));
-  }
-
-  const objA = a as Record<string, unknown>;
-  const objB = b as Record<string, unknown>;
-  const keysA = Object.keys(objA).filter(k => objA[k] !== undefined);
-  const keysB = Object.keys(objB).filter(k => objB[k] !== undefined);
-
-  if (keysA.length !== keysB.length) return false;
-  return keysA.every(k => Object.prototype.hasOwnProperty.call(objB, k) && deepEqual(objA[k], objB[k]));
-}
-
-export function areStatesEquivalent(
-  aActive: UserActiveState,
-  aSlots: Record<number, SaveState | null>,
-  bActive: UserActiveState,
-  bSlots: Record<number, SaveState | null>
-): boolean {
-  const normA = buildCloudPayload(aActive, aSlots);
-  const normB = buildCloudPayload(bActive, bSlots);
-  return (
-    deepEqual(normA.activeState, normB.activeState) &&
-    deepEqual(normA.saveSlots, normB.saveSlots)
-  );
-}
-
-export function areCriticalStatesEquivalent(
-  aActive: UserActiveState,
-  aSlots: Record<number, SaveState | null>,
-  bActive: UserActiveState,
-  bSlots: Record<number, SaveState | null>
-): boolean {
-  const normA = buildCloudPayload(aActive, aSlots);
-  const normB = buildCloudPayload(bActive, bSlots);
-  return (
-    deepEqual(normA.activeState.subjectStatuses, normB.activeState.subjectStatuses) &&
-    deepEqual(normA.activeState.subjectGrades, normB.activeState.subjectGrades) &&
-    normA.activeState.failedCount === normB.activeState.failedCount &&
-    normA.activeState.intermediatePriority === normB.activeState.intermediatePriority &&
-    deepEqual(normA.saveSlots, normB.saveSlots)
-  );
 }
